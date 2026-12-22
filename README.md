@@ -61,9 +61,11 @@ apart. Actual battery use has not been measured.
   automation. Warmth-only events do not. Closing a book, suspending or
   disabling the plugin discards in-flight replies.
 - **Errors.** Missing or invalid measurements leave the light alone and clear
-  sample history. Replies three seconds old or older are discarded. After
-  losing the sensor or worker, retry after at least five seconds. If brightness
-  readback fails, discard any ramp target and measure again.
+  sample history. A reply collected three seconds or more after its request is
+  discarded and a new measurement starts. After losing the sensor or worker,
+  or if no reply arrives, retry after at least five seconds. If a brightness
+  read or write fails, discard any ramp target and measure again. A failed
+  read is not treated as a manual change.
 
 If PowerD reports `flAuto = 1` on activation, before a step or after a failed
 measurement, the plugin disables itself. This guard depends on the installed
@@ -110,6 +112,7 @@ cd /mnt/us/koreader || exit 1
 ```
 
 Standalone tests from the plugin folder use LuaJIT and simulate KOReader.
+They run the real worker loop on a temporary file.
 The sensor diagnostic above requires the Kindle environment.
 
 ```sh

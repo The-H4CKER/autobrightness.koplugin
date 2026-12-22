@@ -30,17 +30,27 @@ local function run(seconds)
     now = finish
 end
 
-local power = { fl_max = 24 }
+-- A failed flIntensity read is nil over LIPC. Newer PowerD versions turn it
+-- into zero. Older ones return nil, so their own write readback raises an error.
+local power, stock_auto, native_off = { fl_max = 24 }, 0, true
+power.lipc_handle = { get_int_property = function(_, service, key)
+    assert(service == "com.lab126.powerd")
+    if key == "flAuto" then return stock_auto end
+    assert(key == "flIntensity")
+    if not power.read_error then return power.live end
+end }
 function power:frontlightIntensityHW()
-    if self.read_error then error("hardware unavailable") end
-    return self.live
+    local level = self.lipc_handle:get_int_property("com.lab126.powerd", "flIntensity")
+    return level or not self.legacy and 0 or nil
 end
 function power:frontlightIntensity() return self.on and self.cache or 0 end
 function power:isFrontlightOn() return self.on end
 function power:setIntensityHW(level)
     assert(level >= 0 and level <= 24)
     writes[#writes + 1] = level
-    self.live, self.on = level, level > 0
+    self.live = level
+    if self.fail_write then self.read_error = true end
+    self.on = self:frontlightIntensityHW() > 0
 end
 function power:setIntensity(level, quiet)
     if self:frontlightIntensity() == level then return false end
@@ -52,6 +62,7 @@ end
 function power:turnOffFrontlight()
     if not self.on then return false end
     self:setIntensityHW(0)
+    self.on = false
     owner:onFrontlightStateChanged()
 end
 function power:turnOnFrontlight()
@@ -107,6 +118,7 @@ local modules = {
     datastorage = { getSettingsDir = function() return "settings" end },
     device = {
         hasFrontlight = function() return true end, isKindle = function() return true end,
+        canTurnFrontlightOff = function() return native_off end,
         getPowerDevice = function() return power end,
     },
     luasettings = { open = function(_, path)
@@ -493,23 +505,120 @@ for _, up in ipairs({ true, false }) do
     assert(#writes == 2 and power.live == (up and 0 or 6) and a.cfg.enabled)
 end
 a = in_flight()
-power.lipc_handle = { get_int_property = function(_, service, key)
-    assert(service == "com.lab126.powerd" and key == "flAuto")
-    return 1
-end }
+stock_auto = 1
 run(2)
 assert(not disk.enabled and live_workers == 0 and #writes == 0)
 a = setup(6, 330)
 run(3)
 assert(not a.cfg.enabled and #writes == 0 and live_workers == 0)
-power.lipc_handle = nil
-a = setup(0, 0)
+stock_auto = 0
+setup(0, 0)
 run(2.81)
 assert(power.live == 1)
-power.lipc_handle = { get_int_property = function() return 1 end }
+stock_auto = 1
 run(3)
 assert(power.live == 1 and not disk.enabled and live_workers == 0)
-power.lipc_handle = nil
+stock_auto = 0
+
+for _, legacy in ipairs({ true, false }) do
+    power.legacy = legacy
+    -- Failed reads, including at startup, are neither zero nor a manual change.
+    for _, outage in ipairs({ 1, 30 }) do
+        a = setup(6, 0)
+        run(4)
+        power.read_error = true
+        run(outage)
+        power.read_error = false
+        run(8)
+        assert(a.cfg.enabled and disk.enabled and power.live == 6 and #writes == 0)
+        power.read_error = true
+        a = setup(6, 0)
+        run(outage)
+        power.read_error = false
+        run(8)
+        assert(a.cfg.enabled and power.live == 6 and #writes == 0, "startup read failure")
+    end
+    -- A genuine zero, or a change made during an outage, still disables.
+    for _, level in ipairs({ 0, 3 }) do
+        setup(6, 0)
+        run(4)
+        power.read_error = level == 3
+        power.live = level
+        run(5)
+        power.read_error = false
+        run(5)
+        assert(not disk.enabled and power.live == level and #writes == 0)
+    end
+    -- An event is immediate even while hardware reads fail.
+    a = setup(6, 0)
+    run(4)
+    power.read_error, power.cache = true, 4
+    a:onFrontlightStateChanged()
+    assert(not a.cfg.enabled)
+    power.read_error = false
+
+    -- The light changes, then PowerD's own readback fails.
+    for _, case in ipairs({ {0, 0, 6}, {6, 57, 0}, {1, 57, 0} }) do
+        local start, ambient, target = unpack(case)
+        a = setup(start, ambient)
+        power.fail_write = true
+        while #writes == 0 do run(0.01) end
+        power.fail_write = nil
+        run(5)
+        power.read_error = false
+        a:onFrontlightStateChanged()
+        assert(a.cfg.enabled, "stale cache after a failed write")
+        run(20)
+        assert(a.cfg.enabled and disk.enabled and power.live == target)
+    end
+end
+-- Without native off support, PowerD must translate the raw property itself.
+native_off = false
+power.lipc_handle.get_int_property = function(_, _, key)
+    return key == "flAuto" and stock_auto or power.live - 1
+end
+function power:frontlightIntensityHW() return self.live end
+a = setup(6, 57)
+run(12)
+assert(a.cfg.enabled and power.live == 0)
+
+-- A late UI tick discards a finished reply without restarting the worker.
+for _, resuming in ipairs({ false, true }) do
+    a = setup(0, resuming and 0 or 57)
+    if resuming then
+        a:onSuspend()
+        a:onResume()
+    else
+        run(8) -- Build up a history that the late reply must clear.
+        assert(#a.filter.samples > 0)
+    end
+    while not a.deadline do run(0.01) end
+    local worker, count = a.sensor, sensor_reads
+    queue[a.tick_cb] = now + 3.5
+    run(3.51)
+    assert(a.sensor == worker and sensor_reads == count + 1 and not a.sensor_error)
+    assert(#writes == 0 and #(a.filter.samples or {}) == 0)
+    run(1.2)
+    assert(#writes == (resuming and 1 or 0), "wake-up still acts on its first fresh reply")
+end
 a:onCloseWidget()
 assert(not next(queue) and live_workers == 0)
+
+-- Run the real worker loop: answer each request, then end quietly on EOF or a
+-- failed read. Reading a directory fails like a socket reset.
+local path = os.tmpname()
+local function worker(input)
+    local pipe = assert(io.popen(string.format(
+        "%s '%s' autobrightness_sensor.lua --worker '%s' 2>&1", input, arg[-1], path)))
+    local output = pipe:read("*a")
+    pipe:close()
+    return output
+end
+local file = assert(io.open(path, "w"))
+file:write("0.184320\n")
+file:close()
+assert(worker("printf '\\n\\n' |") == "0.184320\n0.184320\n")
+assert(worker("< .") == "", "worker reported a closed socket as an error")
+os.remove(path)
+assert(worker("printf '\\n' |") == "\n", "missing sensor")
 print("Runtime checks passed.")

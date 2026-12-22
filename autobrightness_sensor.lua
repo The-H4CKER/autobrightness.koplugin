@@ -10,7 +10,8 @@ end
 -- One newline requests one conversion. EOF ends the worker.
 if ... == "--worker" then
     local path = assert(select(2, ...), "missing IIO path")
-    for _ in io.lines() do
+    -- Unlike io.lines(), io.read() ends quietly if the socket is reset.
+    while io.read() do
         if not io.write(read_line(path) or "", "\n") or not io.flush() then break end
     end
     return

@@ -56,9 +56,17 @@ function AutoBrightness:closeSensor()
     self.sensor, self.deadline = nil, nil
 end
 
+-- Newer PowerD versions report a failed read as zero. With native off support,
+-- flIntensity uses PowerD's scale, so read it directly to keep failures distinct.
+local function read_intensity(p)
+    if p.lipc_handle and Device:canTurnFrontlightOff() then
+        return p.lipc_handle:get_int_property("com.lab126.powerd", "flIntensity")
+    end
+    return (p.frontlightIntensityHW or p.frontlightIntensity)(p)
+end
+
 function AutoBrightness:readLevel()
-    local p = self.powerd
-    local ok, value = pcall(p.frontlightIntensityHW or p.frontlightIntensity, p)
+    local ok, value = pcall(read_intensity, self.powerd)
     if ok and Curve.finite(value) and value >= 0 and value <= self.hw_max then
         return math.floor(value + 0.5)
     end
@@ -223,7 +231,9 @@ function AutoBrightness:advance(current)
     self.writing = false
     if not ok then
         logger.warn("autobrightness: frontlight write failed", err)
-        self.target = nil
+        -- The light may have changed before the error. Accept the next readback.
+        self.cached = self.powerd:frontlightIntensity()
+        self.target, self.expected = nil, nil
         self.filter = {}
         self:schedule(self.cfg.poll_seconds)
         return
@@ -298,10 +308,15 @@ function AutoBrightness:tick()
         return self:requestSample()
     end
 
-    if time.now() >= self.deadline then return self:sensorFailed() end
+    local late = time.now() >= self.deadline
     local lux, status = self.sensor:receive()
+    if status == "closed" or (late and status == "pending") then return self:sensorFailed() end
     if status == "pending" then return self:schedule(0.1) end
-    if status == "closed" then return self:sensorFailed() end
+    if late then
+        -- The UI was busy, not the sensor. Discard the stale reply.
+        self.filter = {}
+        return self:requestSample()
+    end
     local waking = self.waking
     self.deadline, self.waking = nil, nil
     if not Curve.finite(lux) or lux < 0 then
